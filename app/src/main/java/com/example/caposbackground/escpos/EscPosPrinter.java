@@ -41,6 +41,7 @@ import static com.example.caposbackground.escpos.EscPosCommands.*;
  * <p>Line formatting (same as Node module): use [L] left, [C] center, [R] right; &lt;b&gt;&lt;/b&gt; for bold,
  * &lt;u&gt;&lt;/u&gt; for underline, &lt;font size="big"&gt; for large text,
  * &lt;font color="bg-black"&gt; for white text on a black background.
+ * [C]&lt;nvlogo&gt; prints the logo stored in the printer (NV bit image 1) on customer receipts only.
  * Table lines: [L]col1[R]col2[R]col3.
  * Split lines: [L]label [R]value prints label left and value right on one row.
  */
@@ -288,11 +289,36 @@ public class EscPosPrinter {
         else out.write(ALIGN_LEFT);
     }
 
+    /** [C]&lt;nvlogo&gt; — print the logo stored in the printer, not a file from the POS. */
+    private static boolean isNvLogoLine(String line) {
+        return line != null && line.toLowerCase().contains("<nvlogo");
+    }
+
+    /** FS p 1 0, centered. Safe to call only on the customer receipt. */
+    private void printStoredNvLogo() throws IOException {
+        out.write(ALIGN_CENTER);
+        out.write(PRINT_NV_LOGO);
+        out.write(ALIGN_LEFT);
+        out.write(FONT_NORMAL);
+        out.flush();
+        feedLine();
+    }
+
     /** Print lines with [L]/[C]/[R], &lt;b&gt;, &lt;u&gt;, &lt;font size="big"&gt;, &lt;font color="bg-black"&gt;. Optionally cut at end. Call init() once before if starting a new receipt. */
     public void printFormatted(String[] lines, boolean cutAtEnd) throws IOException {
+        printFormatted(lines, cutAtEnd, false);
+    }
+
+    private void printFormatted(String[] lines, boolean cutAtEnd, boolean printNvLogo) throws IOException {
         if (lines == null) return;
         for (String line : lines) {
             if (line == null) continue;
+            if (isNvLogoLine(line)) {
+                if (printNvLogo) {
+                    printStoredNvLogo();
+                }
+                continue;
+            }
             if (line.isEmpty()) {
                 feedLine();
                 continue;
@@ -375,7 +401,7 @@ public class EscPosPrinter {
     public void printReceipt(String header, String content, String footer, int[] colWidths) throws IOException {
         init();
         if (header != null && !header.trim().isEmpty()) {
-            printFormatted(header.split("\n"), false);
+            printFormatted(header.split("\n"), false, true);
         }
         if (content != null && !content.trim().isEmpty()) {
             printTable(content.split("\n"), colWidths != null ? colWidths : DEFAULT_COL_WIDTHS);

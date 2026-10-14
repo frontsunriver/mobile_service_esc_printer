@@ -43,6 +43,13 @@ public final class EscPosCommands {
     /** ESC J n - Feed n dot lines */
     public static final byte[] FEED_DOTS = {0x1B, 0x4A, 0x18};
 
+    /**
+     * FS p n m — print NV bit image.
+     * n = 1 (first logo stored in the printer), m = 0 (normal size).
+     * The image is already in printer memory; no logo file is sent.
+     */
+    public static final byte[] PRINT_NV_LOGO = {0x1C, 0x70, 0x01, 0x00};
+
     // --- Line spacing (optional) ---
     /** ESC 3 n - Set line spacing to n dots */
     // public static final byte[] LINE_SPACING = {0x1B, 0x33, 0x30};
