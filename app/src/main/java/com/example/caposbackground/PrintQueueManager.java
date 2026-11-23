@@ -119,6 +119,38 @@ public class PrintQueueManager {
         config.loadFromFile();
     }
 
+    /**
+     * Pulse the cash drawer on the configured thermal printer.
+     * The caller does not send an IP; USB or network comes from printer config.
+     * Uses the same per-printer lock as receipt printing.
+     */
+    public void openCashDrawer() {
+        new Thread(this::kickCashDrawer, "PrintQueue-drawer").start();
+    }
+
+    private void kickCashDrawer() {
+        boolean usb = config.isThermalUsb();
+        String ip = usb ? usbTargetKey(TYPE_THERMAL) : normalizeIp(config.getThermalIp());
+        if (ip == null) {
+            Log.w(TAG, "No thermal printer configured for cash drawer");
+            return;
+        }
+        int port = config.getPort();
+        synchronized (lockForIp(ip)) {
+            EscPosPrinter printer = null;
+            try {
+                Log.i(TAG, "CASH DRAWER start " + (usb ? "usb" : ("ip=" + ip + " port=" + port)));
+                printer = connectWithRetry(ip, port, -1L, TYPE_THERMAL);
+                printer.openCashDrawer();
+                Log.i(TAG, "CASH DRAWER done");
+            } catch (Exception e) {
+                Log.e(TAG, "CASH DRAWER failed", e);
+            } finally {
+                if (printer != null) printer.close();
+            }
+        }
+    }
+
     public static String getPrinterConfigFilePath(Context context) {
         return PrinterConfig.getConfigFilePath(context != null ? context.getApplicationContext() : null);
     }

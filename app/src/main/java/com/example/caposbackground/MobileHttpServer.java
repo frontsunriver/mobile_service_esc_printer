@@ -63,6 +63,15 @@ public class MobileHttpServer extends NanoHTTPD {
         PrintQueueManager.getInstance(appContext).dispatchReceipt(id);
     }
 
+    /** Drawer kick is not a receipt. Match the dedicated path or action so it is not saved. */
+    private static boolean isOpenDrawerRequest(String uri, JSONObject bodyJson) {
+        if (uri != null && (uri.endsWith("/printer/open-drawer") || "/open-drawer".equals(uri))) {
+            return true;
+        }
+        if (bodyJson == null) return false;
+        return "open_drawer".equalsIgnoreCase(bodyJson.optString("action", ""));
+    }
+
     private static boolean isFlagSet(JSONObject json, String key) {
         if (json == null || key == null) return false;
         Object v = json.opt(key);
@@ -104,6 +113,16 @@ public class MobileHttpServer extends NanoHTTPD {
                         params.putAll(parseFormBody(rawBody));
                     }
                 }
+            }
+
+            if (isOpenDrawerRequest(uri, bodyJson)) {
+                Log.i(TAG, "Open drawer request");
+                if (appContext != null) {
+                    PrintQueueManager.getInstance(appContext).openCashDrawer();
+                }
+                return addCorsHeaders(
+                        newFixedLengthResponse(Response.Status.OK, "application/json", "{\"ok\":true}"),
+                        "*");
             }
 
             if (bodyJson != null && receiptDbHelper != null) {

@@ -39,7 +39,8 @@ import static com.example.caposbackground.escpos.EscPosCommands.*;
  * </pre>
  *
  * <p>Line formatting (same as Node module): use [L] left, [C] center, [R] right; &lt;b&gt;&lt;/b&gt; for bold,
- * &lt;u&gt;&lt;/u&gt; for underline, &lt;font size="big"&gt; for large text,
+ * &lt;u&gt;&lt;/u&gt; for underline, &lt;font size="mid"&gt; for tall text,
+ * &lt;font size="medium"&gt; for normal text, &lt;font size="big"&gt; for large text,
  * &lt;font color="bg-black"&gt; for white text on a black background.
  * [C]&lt;nvlogo&gt; prints the logo stored in the printer (NV bit image 1) on customer receipts only.
  * Table lines: [L]col1[R]col2[R]col3.
@@ -53,9 +54,14 @@ public class EscPosPrinter {
     private static final Pattern TAG_PATTERN = Pattern.compile("<[^>]*>");
     private static final Pattern ALIGN_MARKER = Pattern.compile("\\[(L|R|C)\\]");
 
-    /** Characters per line (80 mm, normal font). Matches {@link #DEFAULT_COL_WIDTHS} total. */
+    /** Characters per line (80 mm, normal / mid font). Matches {@link #DEFAULT_COL_WIDTHS} total. */
     private static final int LINE_WIDTH = 48;
     private static final int LINE_WIDTH_BIG = 24;
+
+    /** ESC/POS has no 1.5x; size="mid" is double-height only, size="big" is double-width + double-height. */
+    private static final int SIZE_NORMAL = 0;
+    private static final int SIZE_MEDIUM = 1;
+    private static final int SIZE_BIG = 2;
 
     /** Default column widths for receipt table (Name, QTY, Price). */
     public static final int[] DEFAULT_COL_WIDTHS = {34, 6, 8};
@@ -140,6 +146,12 @@ public class EscPosPrinter {
         return this;
     }
 
+    /** Pulse the cash drawer. Does not feed or cut paper. */
+    public void openCashDrawer() throws IOException {
+        out.write(OPEN_CASH_DRAWER);
+        out.flush();
+    }
+
     public void close() {
         try {
             out.close();
@@ -181,11 +193,21 @@ public class EscPosPrinter {
                 || lower.contains("color=bg-black");
     }
 
+    private static int parseFontSize(String line) {
+        if (line == null) return SIZE_NORMAL;
+        String lower = line.toLowerCase();
+        if (lower.contains("size=\"big\"") || lower.contains("size='big'")) return SIZE_BIG;
+        // size="medium" is normal (POS alias). Only size="mid" is double-height.
+        if (lower.contains("size=\"medium\"") || lower.contains("size='medium'")) return SIZE_NORMAL;
+        if (lower.contains("size=\"mid\"") || lower.contains("size='mid'")) return SIZE_MEDIUM;
+        return SIZE_NORMAL;
+    }
+
     private static void parseLine(String line, int[] outAlign, boolean[] outBold,
-                                  boolean[] outUnderline, boolean[] outBig, boolean[] outBgBlack) {
+                                  boolean[] outUnderline, int[] outSize, boolean[] outBgBlack) {
         outBold[0] = line != null && line.contains("<b>") && line.contains("</b>");
         outUnderline[0] = line != null && (line.contains("<u>") && line.contains("</u>"));
-        outBig[0] = line != null && (line.contains("size=\"big\"") || line.contains("size='big'"));
+        outSize[0] = parseFontSize(line);
         outBgBlack[0] = hasBgBlack(line);
         String clean = stripTags(line);
         int lead = countLeadingSpaces(clean);
@@ -289,6 +311,15 @@ public class EscPosPrinter {
         else out.write(ALIGN_LEFT);
     }
 
+    /** Combine size + underline in one ESC ! n so underline does not reset character size. */
+    private void writeFontMode(int size, boolean underline) throws IOException {
+        int n = 0;
+        if (size == SIZE_MEDIUM) n |= 0x10;
+        else if (size == SIZE_BIG) n |= 0x30;
+        if (underline) n |= 0x80;
+        out.write(new byte[]{0x1B, 0x21, (byte) n});
+    }
+
     /** [C]&lt;nvlogo&gt; — print the logo stored in the printer, not a file from the POS. */
     private static boolean isNvLogoLine(String line) {
         return line != null && line.toLowerCase().contains("<nvlogo");
@@ -304,7 +335,7 @@ public class EscPosPrinter {
         feedLine();
     }
 
-    /** Print lines with [L]/[C]/[R], &lt;b&gt;, &lt;u&gt;, &lt;font size="big"&gt;, &lt;font color="bg-black"&gt;. Optionally cut at end. Call init() once before if starting a new receipt. */
+    /** Print lines with [L]/[C]/[R], &lt;b&gt;, &lt;u&gt;, &lt;font size="mid"|"medium"|"big"&gt;, &lt;font color="bg-black"&gt;. Optionally cut at end. Call init() once before if starting a new receipt. */
     public void printFormatted(String[] lines, boolean cutAtEnd) throws IOException {
         printFormatted(lines, cutAtEnd, false);
     }
@@ -324,13 +355,14 @@ public class EscPosPrinter {
                 continue;
             }
             int[] align = {0};
-            boolean[] bold = {false}, underline = {false}, big = {false}, bgBlack = {false};
-            parseLine(line, align, bold, underline, big, bgBlack);
+            boolean[] bold = {false}, underline = {false}, bgBlack = {false};
+            int[] size = {SIZE_NORMAL};
+            parseLine(line, align, bold, underline, size, bgBlack);
             String clean = stripTags(line);
             String text;
             if (needsCompositeLine(clean)) {
                 String[] parts = parseCompositeLine(clean);
-                int width = big[0] ? LINE_WIDTH_BIG : LINE_WIDTH;
+                int width = size[0] == SIZE_BIG ? LINE_WIDTH_BIG : LINE_WIDTH;
                 text = buildLeftRightLine(parts[0], parts[1], width);
                 align[0] = 0;
             } else {
@@ -340,9 +372,7 @@ public class EscPosPrinter {
                 feedLine();
                 continue;
             }
-            if (big[0]) out.write(FONT_BIG);
-            else out.write(FONT_NORMAL);
-            if (underline[0]) out.write(FONT_UNDERLINE);
+            writeFontMode(size[0], underline[0]);
             if (bold[0]) out.write(BOLD_ON);
             else out.write(BOLD_OFF);
             align(align[0]);

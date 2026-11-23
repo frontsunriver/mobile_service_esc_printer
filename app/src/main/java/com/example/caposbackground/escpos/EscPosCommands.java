@@ -17,6 +17,8 @@ public final class EscPosCommands {
     // --- Font / style ---
     /** ESC ! n - Select print mode: 0x00 = normal */
     public static final byte[] FONT_NORMAL = {0x1B, 0x21, 0x00};
+    /** ESC ! n - Double height only (0x10). Used for font size="mid". */
+    public static final byte[] FONT_MEDIUM = {0x1B, 0x21, 0x10};
     /** ESC ! n - Double height (0x10) + double width (0x20) = 0x30 = big */
     public static final byte[] FONT_BIG = {0x1B, 0x21, 0x30};
     /** ESC ! n - Underline (0x80) */
@@ -42,6 +44,11 @@ public final class EscPosCommands {
     public static final byte[] FEED_LINE = {0x1B, 0x64, 0x01};
     /** ESC J n - Feed n dot lines */
     public static final byte[] FEED_DOTS = {0x1B, 0x4A, 0x18};
+    /**
+     * ESC p m t1 t2 — pulse cash-drawer pin 2.
+     * t1 and t2 are on/off times in 2ms units. No paper feed or cut.
+     */
+    public static final byte[] OPEN_CASH_DRAWER = {0x1B, 0x70, 0x00, 0x19, (byte) 0xFA};
 
     /**
      * FS p n m — print NV bit image.

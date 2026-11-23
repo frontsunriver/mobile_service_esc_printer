@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- For printer config in Download/CaposBackground/ -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
@@ -34,7 +35,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Foreground service that runs the HTTP server; started from MainActivity -->
+        <!-- Foreground service that runs the HTTP server; started from MainActivity or after reboot -->
         <service
             android:name="com.example.caposbackground.HttpServerForegroundService"
             android:enabled="true"
@@ -44,6 +45,18 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local HTTP server for receiving requests on this device" />
         </service>
+
+        <!-- Auto-start the HTTP service after reboot when printer_ips.json exists in Downloads -->
+        <receiver
+            android:name="com.example.caposbackground.BootCompletedReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>
