@@ -129,23 +129,118 @@ public class PrinterConfig {
                 + "}\n";
     }
 
+    /** App-private copy of printer_ips.json. Always readable after the user selects the file. */
+    public static File getInstalledConfigFile(Context context) {
+        return new File(getConfigDirFallback(context), CONFIG_FILENAME);
+    }
+
+    private static String stripBom(String content) {
+        if (content == null || content.isEmpty()) return content;
+        if (content.charAt(0) == '\uFEFF') return content.substring(1);
+        return content;
+    }
+
+    private static String normalizeConfigKey(String key) {
+        if (key == null) return "";
+        String k = key.trim().toLowerCase().replace('-', '_');
+        switch (k) {
+            case "thermalip":
+            case "thermal_ip":
+                return "thermal_ip";
+            case "kitchenip":
+            case "kitchen_ip":
+                return "kitchen_ip";
+            case "kitchen1ip":
+            case "kitchen1_ip":
+                return "kitchen1_ip";
+            case "kitchen2ip":
+            case "kitchen2_ip":
+                return "kitchen2_ip";
+            case "kitchen3ip":
+            case "kitchen3_ip":
+                return "kitchen3_ip";
+            case "kitchen4ip":
+            case "kitchen4_ip":
+                return "kitchen4_ip";
+            case "kitchen5ip":
+            case "kitchen5_ip":
+                return "kitchen5_ip";
+            case "thermalconnection":
+            case "thermal_connection":
+                return "thermal_connection";
+            case "kitchenconnection":
+            case "kitchen_connection":
+                return "kitchen_connection";
+            default:
+                return k;
+        }
+    }
+
     /** Parse JSON config content into key-value map (e.g. "thermal_ip" -> "192.168.2.100"). Returns null on error. */
-    private Map<String, String> parseConfigFromJson(String content) {
+    private static Map<String, String> parseConfigFromJson(String content) {
         if (content == null || content.trim().isEmpty()) return null;
         try {
-            JSONObject obj = new JSONObject(content.trim());
+            JSONObject obj = new JSONObject(stripBom(content).trim());
             Map<String, String> map = new HashMap<>();
             Iterator<String> keys = obj.keys();
             while (keys.hasNext()) {
                 String key = keys.next();
                 Object val = obj.opt(key);
-                if (val != null) map.put(key, String.valueOf(val).trim());
+                if (val != null) map.put(normalizeConfigKey(key), String.valueOf(val).trim());
             }
             return map;
         } catch (Exception e) {
             Log.e(TAG, "Failed to parse JSON config", e);
             return null;
         }
+    }
+
+    /**
+     * Read, validate, and copy the user-picked printer_ips.json into app storage
+     * so printing does not depend on Downloads/SAF remaining readable.
+     */
+    public static Map<String, String> installFromUri(Context context, Uri uri) throws java.io.IOException {
+        if (context == null || uri == null) throw new java.io.IOException("No printer config file");
+        Context app = context.getApplicationContext();
+        String content;
+        try (InputStream in = app.getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new java.io.IOException("Cannot open printer_ips.json");
+            content = readStreamToString(in);
+        }
+        Map<String, String> map = parseConfigFromJson(content);
+        if (map == null || map.isEmpty()) {
+            throw new java.io.IOException("Invalid printer_ips.json (need thermal_ip / kitchen_ip)");
+        }
+        File dest = getInstalledConfigFile(app);
+        File dir = dest.getParentFile();
+        if (dir != null && !dir.exists() && !dir.mkdirs()) {
+            throw new java.io.IOException("Cannot create config folder");
+        }
+        try (OutputStreamWriter writer = new OutputStreamWriter(
+                new FileOutputStream(dest), StandardCharsets.UTF_8)) {
+            writer.write(stripBom(content).trim());
+        }
+        setConfigFileUri(app, uri.toString());
+        Log.i(TAG, "Installed printer config to " + dest.getAbsolutePath()
+                + " thermal_ip=" + map.get("thermal_ip")
+                + " kitchen_ip=" + map.get("kitchen_ip"));
+        return map;
+    }
+
+    public static boolean hasInstalledConfig(Context context) {
+        if (context == null) return false;
+        File f = getInstalledConfigFile(context);
+        return f.isFile() && f.length() > 0;
+    }
+
+    /** True when a selected/internal copy exists, or printer_ips.json is in public Downloads. */
+    public static boolean hasUsableConfig(Context context) {
+        return hasInstalledConfig(context) || existsInDownloads(context);
+    }
+
+    public String getLoadedSummary() {
+        return "thermal " + getThermalConnection() + "=" + getThermalIp()
+                + ", kitchen " + getKitchenConnection() + "=" + getKitchenIp();
     }
 
     /** Read full file content as UTF-8 string. Returns null on error. */
@@ -169,6 +264,100 @@ public class PrinterConfig {
         return getConfigFileInDownload(context).getAbsolutePath();
     }
 
+    /**
+     * True when {@link #CONFIG_FILENAME} is present in the public Downloads folder
+     * ({@code Download/printer_ips.json} or {@code Download/CaposBackground/printer_ips.json}),
+     * or when a persistable SAF URI from the in-app picker still opens.
+     * Used after reboot: the background service starts only when this file exists.
+     */
+    public static boolean existsInDownloads(Context context) {
+        if (context != null && canOpenSavedConfigUri(context.getApplicationContext())) {
+            return true;
+        }
+
+        File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        File inSubdir = new File(new File(downloadsDir, CONFIG_DIR), CONFIG_FILENAME);
+        File inRoot = new File(downloadsDir, CONFIG_FILENAME);
+        Log.i(TAG, "Config check subdir=" + inSubdir.getAbsolutePath()
+                + " exists=" + inSubdir.exists() + " readable=" + inSubdir.canRead()
+                + " storage=" + Environment.getExternalStorageState());
+        if (fileLooksPresent(inSubdir) || fileLooksPresent(inRoot)) {
+            return true;
+        }
+        if (context != null && existsInDownloadsViaMediaStore(context.getApplicationContext())) {
+            return true;
+        }
+        Log.i(TAG, "printer_ips.json not found in Downloads");
+        return false;
+    }
+
+    /** Saved picker URI still points at a readable printer_ips.json. */
+    private static boolean canOpenSavedConfigUri(Context context) {
+        String uriString = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_CONFIG_FILE_URI, null);
+        if (uriString == null || uriString.isEmpty()) return false;
+        try (InputStream in = context.getContentResolver().openInputStream(Uri.parse(uriString))) {
+            if (in != null) {
+                Log.d(TAG, "Found config via saved Downloads URI");
+                return true;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Saved config URI not readable: " + e.getMessage());
+        }
+        return false;
+    }
+
+    /**
+     * Presence is enough for the boot gate. {@link File#canRead()} is often false on
+     * Android 10+ scoped storage even when the file is visible.
+     */
+    private static boolean fileLooksPresent(File file) {
+        if (file == null || !file.isFile()) return false;
+        Log.d(TAG, "Found config file: " + file.getAbsolutePath() + " readable=" + file.canRead());
+        return true;
+    }
+
+    /** Android 10+: look up printer_ips.json in Downloads and Files MediaStore collections. */
+    private static boolean existsInDownloadsViaMediaStore(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
+        if (queryMediaStoreByName(context,
+                MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                MediaStore.Downloads.DISPLAY_NAME,
+                MediaStore.Downloads.RELATIVE_PATH)) {
+            return true;
+        }
+        return queryMediaStoreByName(context,
+                MediaStore.Files.getContentUri("external"),
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.RELATIVE_PATH);
+    }
+
+    private static boolean queryMediaStoreByName(Context context, android.net.Uri uri,
+                                                 String nameColumn, String pathColumn) {
+        try {
+            String[] projection = { nameColumn, pathColumn };
+            String selection = nameColumn + "=?";
+            String[] selectionArgs = new String[]{ CONFIG_FILENAME };
+            try (android.database.Cursor c = context.getContentResolver()
+                    .query(uri, projection, selection, selectionArgs, null)) {
+                if (c == null) return false;
+                int pathCol = c.getColumnIndex(pathColumn);
+                while (c.moveToNext()) {
+                    String relPath = pathCol >= 0 ? c.getString(pathCol) : "";
+                    if (relPath == null) relPath = "";
+                    String lower = relPath.toLowerCase();
+                    if (lower.contains("download") || relPath.contains(CONFIG_DIR) || relPath.isEmpty()) {
+                        Log.d(TAG, "Found " + CONFIG_FILENAME + " via MediaStore (path: " + relPath + ")");
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "MediaStore existence check failed for " + uri, e);
+        }
+        return false;
+    }
+
     /** Set the config file URI (e.g. from "Select file" in app). Use this to load from Download/CaposBackground when the user picks the file. */
     public static void setConfigFileUri(Context context, String uriString) {
         if (context == null) return;
@@ -183,11 +372,23 @@ public class PrinterConfig {
                 .edit().remove(KEY_CONFIG_FILE_URI).apply();
     }
 
-    /** (Re)load IP list: prefer user-selected file (Download path), then MediaStore/direct path, then app storage. */
+    /** (Re)load IP list: installed app copy first, then SAF URI, then Downloads. */
     public void loadFromFile() {
         Map<String, String> map = null;
 
-        // 0) User previously selected a file (e.g. Download/CaposBackground/printer_ips.json) via SAF
+        // 0) Copy installed when the user picked printer_ips.json (always readable)
+        File installed = getInstalledConfigFile(appContext);
+        if (installed.isFile()) {
+            map = parseConfigFromJson(readFileContent(installed));
+            if (map != null && !map.isEmpty()) {
+                fileIps = map;
+                Log.i(TAG, "Loaded printer config from installed copy: " + getLoadedSummary());
+                return;
+            }
+            map = null;
+        }
+
+        // 1) User previously selected a file (e.g. Download/CaposBackground/printer_ips.json) via SAF
         String uriString = prefs.getString(KEY_CONFIG_FILE_URI, null);
         if (uriString != null && !uriString.isEmpty()) {
             try {
@@ -232,13 +433,10 @@ public class PrinterConfig {
             }
         }
 
-        // 3) Fallback: app storage (only if Download path not available)
+        // 3) Fallback: app storage (do not auto-create a dummy file — that hid the real config)
         if (map == null) {
             File appDir = getConfigDirFallback(appContext);
             File appFile = new File(appDir, CONFIG_FILENAME);
-            if (!appFile.exists() || !appFile.canRead()) appFile = new File(appDir, CONFIG_FILENAME_LEGACY);
-            if (!appFile.exists()) ensureDefaultConfigFile(new File(appDir, CONFIG_FILENAME));
-            appFile = new File(appDir, CONFIG_FILENAME);
             if (!appFile.exists() || !appFile.canRead()) appFile = new File(appDir, CONFIG_FILENAME_LEGACY);
             if (appFile.exists() && appFile.canRead()) {
                 String content = readFileContent(appFile);
@@ -361,7 +559,7 @@ public class PrinterConfig {
 
     private Map<String, String> readAndParseConfigFromUri(android.content.ContentResolver cr, android.net.Uri contentUri) {
         try (InputStream in = cr.openInputStream(contentUri)) {
-            String content = readStreamContent(in);
+            String content = readStreamToString(in);
             Map<String, String> map = content != null ? parseConfigFromJson(content) : null;
             if (map == null && content != null && content.contains("=") && !content.trim().startsWith("{")) {
                 try (InputStream in2 = cr.openInputStream(contentUri)) {
@@ -376,7 +574,7 @@ public class PrinterConfig {
     }
 
     /** Read InputStream to UTF-8 string. Caller closes the stream. */
-    private String readStreamContent(InputStream in) {
+    private static String readStreamToString(InputStream in) {
         if (in == null) return null;
         try {
             BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));

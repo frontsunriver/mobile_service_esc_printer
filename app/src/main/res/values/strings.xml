@@ -13,4 +13,6 @@
     <string name="printer_config_selected">Using config from selected file (e.g. Download/CaposBackground)</string>
     <string name="printer_config_selected_temporary">Config loaded for now (permission not persisted)</string>
     <string name="printer_config_select_failed">Could not read selected config file</string>
+    <string name="printer_config_loaded">Printer config loaded: %1$s</string>
+    <string name="allow_all_files_access">Allow all-files access so printer_ips.json can be read from Downloads after reboot.</string>
 </resources>

@@ -9,7 +9,10 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.ContentResolver;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.provider.Settings;
 import android.util.Log;
 import android.os.Bundle;
 import android.os.Handler;
@@ -36,38 +39,19 @@ public class MainActivity extends AppCompatActivity {
     private static final String TAG = "MainActivity";
     private static final int NOTIFICATION_PERMISSION_REQUEST = 1;
     private static final int STORAGE_PERMISSION_REQUEST = 2;
+    /** Extra from {@link BootCompletedReceiver} when startForegroundService is blocked. */
+    public static final String EXTRA_AUTO_START = "auto_start";
 
     private final ActivityResultLauncher<String[]> selectConfigFileLauncher = registerForActivityResult(
             new ActivityResultContracts.OpenDocument(),
             uri -> {
                 if (uri == null) return;
-                final ContentResolver resolver = getContentResolver();
                 try {
-                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    PrinterConfig.setConfigFileUri(this, uri.toString());
-                    PrintQueueManager queue = PrintQueueManager.getInstance(this);
-                    if (queue != null) queue.reloadPrinterConfig();
-                    Toast.makeText(this, R.string.printer_config_selected, Toast.LENGTH_SHORT).show();
-                } catch (SecurityException e) {
-                    // Some providers don't support persistable permissions; still try immediate read.
-                    Log.w(TAG, "Persistable permission failed; trying temporary read", e);
-                    try (java.io.InputStream in = resolver.openInputStream(uri)) {
-                        if (in != null) {
-                            PrinterConfig.setConfigFileUri(this, uri.toString());
-                            PrintQueueManager queue = PrintQueueManager.getInstance(this);
-                            if (queue != null) queue.reloadPrinterConfig();
-                            Toast.makeText(this, R.string.printer_config_selected_temporary, Toast.LENGTH_SHORT).show();
-                            return;
-                        }
-                    } catch (Exception ex) {
-                        Log.e(TAG, "Temporary read also failed", ex);
-                    }
-                    Toast.makeText(this, R.string.printer_config_select_failed, Toast.LENGTH_SHORT).show();
+                    getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 } catch (Exception e) {
-                    // Android 12 providers sometimes throw IllegalArgumentException/RuntimeException here.
-                    Log.e(TAG, "Failed to process selected config URI", e);
-                    Toast.makeText(this, R.string.printer_config_select_failed, Toast.LENGTH_SHORT).show();
+                    Log.w(TAG, "Persistable permission not granted; installing from temporary access", e);
                 }
+                applySelectedConfig(uri);
             });
     private final ActivityResultLauncher<Intent> selectConfigFileFallbackLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
@@ -75,23 +59,14 @@ public class MainActivity extends AppCompatActivity {
                 if (result.getResultCode() != RESULT_OK || result.getData() == null) return;
                 android.net.Uri uri = result.getData().getData();
                 if (uri == null) return;
-                final ContentResolver resolver = getContentResolver();
-                try (java.io.InputStream in = resolver.openInputStream(uri)) {
-                    if (in == null) throw new IllegalStateException("Cannot open selected file");
-                    // ACTION_GET_CONTENT may not support persistable permission; use temporary access.
-                    PrinterConfig.setConfigFileUri(this, uri.toString());
-                    PrintQueueManager queue = PrintQueueManager.getInstance(this);
-                    if (queue != null) queue.reloadPrinterConfig();
-                    Toast.makeText(this, R.string.printer_config_selected_temporary, Toast.LENGTH_SHORT).show();
-                } catch (Exception e) {
-                    Log.e(TAG, "Fallback picker failed", e);
-                    Toast.makeText(this, R.string.printer_config_select_failed, Toast.LENGTH_SHORT).show();
-                }
+                applySelectedConfig(uri);
             });
 
     /** Server state from broadcasts (works even when getInstance() is null). */
     private boolean serverRunning;
     private String serverUrl;
+    /** Do not auto-start again in this session after the user taps Stop. */
+    private boolean userStoppedThisSession;
 
     private Button buttonToggle;
     private Button buttonCopy;
@@ -136,11 +111,49 @@ public class MainActivity extends AppCompatActivity {
         status = findViewById(R.id.status);
 
         ensureNotificationPermission();
-        ensureStoragePermission();
         buttonToggle.setOnClickListener(v -> toggleServer());
         buttonCopy.setOnClickListener(v -> copyUrlToClipboard());
         findViewById(R.id.button_select_config).setOnClickListener(v -> openPrinterConfigFilePicker());
         requestUsbPrinterPermissionIfNeeded();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        HttpServerForegroundService svc = HttpServerForegroundService.getInstance();
+        if (svc != null && svc.isRunning()) {
+            serverRunning = true;
+            serverUrl = svc.getServerUrl();
+            if (buttonToggle != null) updateUi();
+            return;
+        }
+        if (buttonToggle != null) updateUi();
+        if (userStoppedThisSession) return;
+        boolean fromBootFallback = getIntent() != null && getIntent().getBooleanExtra(EXTRA_AUTO_START, false);
+        boolean shouldRun = fromBootFallback
+                || HttpServerForegroundService.isAutoStartEnabled(this)
+                || PrinterConfig.hasUsableConfig(this);
+        if (shouldRun) {
+            Log.i(TAG, "Auto-starting HTTP service from UI so printing is available immediately");
+            startServer();
+        }
+    }
+
+    /** Copy printer_ips.json into app storage, reload IPs, then start HTTP so the first print works. */
+    private void applySelectedConfig(Uri uri) {
+        try {
+            PrinterConfig.installFromUri(this, uri);
+            PrintQueueManager queue = PrintQueueManager.getInstance(this);
+            queue.reloadPrinterConfig();
+            Toast.makeText(this, getString(R.string.printer_config_loaded, queue.getConfigSummary()),
+                    Toast.LENGTH_LONG).show();
+            startServerIfNeeded();
+            requestUsbPrinterPermissionIfNeeded();
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to install printer_ips.json", e);
+            Toast.makeText(this, getString(R.string.printer_config_select_failed) + ": " + e.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
     /** If thermal or kitchen is USB, ask for USB printer access while the UI is visible. */
@@ -184,9 +197,37 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** Request storage permission so Download/CaposBackground/printer_ips.json can be read (Android 9 and below). */
-    private void ensureStoragePermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return; // Android 10+ uses MediaStore, no path permission
+    /**
+     * Ask for reboot-related permissions only after the HTTP server is already running.
+     * Opening Settings in onCreate backgrounds the app and Android 12+ then blocks the service,
+     * which is why the first print after selecting printer_ips.json failed.
+     */
+    private void requestRebootPermissionsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && !Environment.isExternalStorageManager()) {
+            Toast.makeText(this, R.string.allow_all_files_access, Toast.LENGTH_LONG).show();
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                intent.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+            } catch (Exception e) {
+                Log.w(TAG, "Could not open all-files access settings", e);
+            }
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                    intent.setData(Uri.parse("package:" + getPackageName()));
+                    startActivity(intent);
+                } catch (Exception e) {
+                    Log.w(TAG, "Could not request battery optimization exemption", e);
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return;
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
         if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE, android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, STORAGE_PERMISSION_REQUEST);
@@ -203,19 +244,20 @@ public class MainActivity extends AppCompatActivity {
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
 
+    /** Start HTTP immediately (never the boot-wait path) so the first print can be received. */
+    private void startServerIfNeeded() {
+        HttpServerForegroundService svc = HttpServerForegroundService.getInstance();
+        if (svc != null && svc.isRunning()) return;
+        startServer();
+    }
+
     private void startServer() {
-        Intent intent = new Intent(this, HttpServerForegroundService.class);
-        intent.setAction(HttpServerForegroundService.ACTION_START_SERVER);
-        intent.setPackage(getPackageName());
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent);
-            } else {
-                startService(intent);
-            }
+            HttpServerForegroundService.start(this);
             Toast.makeText(this, R.string.service_running, Toast.LENGTH_SHORT).show();
             updateUi();
             scheduleUiRefresh(0, 15);
+            uiHandler.postDelayed(this::requestRebootPermissionsIfNeeded, 1500);
         } catch (Exception e) {
             Log.e(TAG, "Failed to start foreground service", e);
             Toast.makeText(this, "Cannot start service: " + e.getMessage(), Toast.LENGTH_LONG).show();
@@ -234,6 +276,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void stopServer() {
+        userStoppedThisSession = true;
+        HttpServerForegroundService.setAutoStartEnabled(this, false);
         stopService(new Intent(this, HttpServerForegroundService.class));
         serverRunning = false;
         serverUrl = null;

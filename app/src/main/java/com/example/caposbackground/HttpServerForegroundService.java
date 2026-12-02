@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Binder;
@@ -20,6 +21,7 @@ import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.NetworkInterface;
 import java.util.Enumeration;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Foreground service that runs the HTTP server in the background so it can receive
@@ -44,10 +46,16 @@ public class HttpServerForegroundService extends Service {
 
     public static final String CHANNEL_ID = "http_server_channel";
     public static final int NOTIFICATION_ID = 1001;
+    private static final String PREFS_NAME = "capos_service";
+    /** Remember that the user (or a successful boot start) wants the HTTP service after reboot. */
+    private static final String KEY_AUTO_START = "auto_start_enabled";
 
     private static final long PRINT_POLL_INTERVAL_MS = 8000L;
+    private static final int BOOT_CONFIG_ATTEMPTS = 15;
+    private static final long BOOT_CONFIG_RETRY_MS = 2000L;
 
     private final IBinder binder = new LocalBinder();
+    private final AtomicBoolean bootWaitStarted = new AtomicBoolean(false);
     private MobileHttpServer httpServer;
     private int port = MobileHttpServer.DEFAULT_PORT;
     private boolean isRunning;
@@ -86,11 +94,20 @@ public class HttpServerForegroundService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         Log.d(TAG, "onStartCommand action=" + (intent != null ? intent.getAction() : "null"));
         if (intent != null && ACTION_STOP_SERVICE.equals(intent.getAction())) {
+            setAutoStartEnabled(this, false);
             stopSelf();
             return START_NOT_STICKY;
         }
         instance = this;
-        // Start the HTTP server (when user tapped "Start HTTP server" or service was (re)started)
+        if (isRunning()) {
+            return START_STICKY;
+        }
+        // UI / sticky restart must open the HTTP port immediately. Boot-wait is only for reboot.
+        boolean fromBoot = intent != null && intent.getBooleanExtra(EXTRA_FROM_BOOT, false);
+        if (fromBoot) {
+            waitForConfigThenStart();
+            return START_STICKY;
+        }
         startServer();
         return START_STICKY;
     }
@@ -153,17 +170,100 @@ public class HttpServerForegroundService extends Service {
     public static final String ACTION_STOP_SERVICE = "com.example.caposbackground.STOP_SERVICE";
     /** Intent action to start the HTTP server (use this when starting the service from the app). */
     public static final String ACTION_START_SERVER = "com.example.caposbackground.START_SERVER";
+    /** True when the service was started from {@link BootCompletedReceiver}. */
+    public static final String EXTRA_FROM_BOOT = "from_boot";
 
-    private void startServer() {
+    /** Start the foreground HTTP service from the UI. */
+    public static void start(Context context) {
+        start(context, false);
+    }
+
+    /** Start after reboot; the service waits for printer_ips.json before opening the HTTP port. */
+    public static void startFromBoot(Context context) {
+        start(context, true);
+    }
+
+    private static void start(Context context, boolean fromBoot) {
+        if (context == null) return;
+        Context app = context.getApplicationContext();
+        Intent intent = new Intent(app, HttpServerForegroundService.class);
+        intent.setAction(ACTION_START_SERVER);
+        intent.putExtra(EXTRA_FROM_BOOT, fromBoot);
+        intent.setPackage(app.getPackageName());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            app.startForegroundService(intent);
+        } else {
+            app.startService(intent);
+        }
+    }
+
+    public static void setAutoStartEnabled(Context context, boolean enabled) {
+        if (context == null) return;
+        context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_AUTO_START, enabled).apply();
+        Log.i(TAG, "auto-start after reboot set to " + enabled);
+    }
+
+    public static boolean isAutoStartEnabled(Context context) {
+        if (context == null) return false;
+        return context.getApplicationContext()
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_AUTO_START, false);
+    }
+
+    /**
+     * After reboot, retry until Downloads is mounted and printer_ips.json is visible.
+     * If the file is not visible yet but auto-start is enabled (service ran before),
+     * start anyway so later reboots still print; the poll reloads IPs when storage is ready.
+     * Do not stopSelf() on a failed file check — that is what killed printing on reboot 2+.
+     */
+    private void waitForConfigThenStart() {
+        if (isRunning()) return;
+        if (!bootWaitStarted.compareAndSet(false, true)) return;
+        new Thread(() -> {
+            try {
+                for (int attempt = 1; attempt <= BOOT_CONFIG_ATTEMPTS; attempt++) {
+                    if (isRunning()) return;
+                    if (PrinterConfig.hasUsableConfig(this)) {
+                        Log.i(TAG, "printer_ips.json found after reboot (attempt " + attempt + ")");
+                        startServer();
+                        return;
+                    }
+                    Log.i(TAG, "Waiting for printer_ips.json in Downloads (attempt "
+                            + attempt + "/" + BOOT_CONFIG_ATTEMPTS + ")");
+                    try {
+                        Thread.sleep(BOOT_CONFIG_RETRY_MS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+                if (isRunning()) return;
+                if (isAutoStartEnabled(this)) {
+                    Log.w(TAG, "Config not visible yet; starting HTTP anyway because auto-start is enabled");
+                    startServer();
+                    return;
+                }
+                Log.w(TAG, "printer_ips.json not found and auto-start is off; stopping service");
+                stopSelf();
+            } finally {
+                bootWaitStarted.set(false);
+            }
+        }, "BootConfigWait").start();
+    }
+
+    private synchronized void startServer() {
         if (httpServer != null) {
             Log.d(TAG, "startServer: already running");
             return;
         }
         Log.d(TAG, "startServer: starting HTTP server on port " + port);
         try {
+            PrintQueueManager.getInstance(this).reloadPrinterConfig();
             httpServer = new MobileHttpServer(this, port);
             httpServer.start(30000);
             isRunning = true;
+            setAutoStartEnabled(this, true);
             if (receiptDbHelper == null) receiptDbHelper = new ReceiptDbHelper(this);
             int cleared = receiptDbHelper.deleteAllPending();
             if (cleared > 0) {

@@ -117,6 +117,11 @@ public class PrintQueueManager {
 
     public void reloadPrinterConfig() {
         config.loadFromFile();
+        Log.i(TAG, "Printer config: " + config.getLoadedSummary());
+    }
+
+    public String getConfigSummary() {
+        return config.getLoadedSummary();
     }
 
     /**
@@ -161,6 +166,7 @@ public class PrintQueueManager {
      */
     public void dispatchReceipt(long receiptId) {
         if (receiptId < 0) return;
+        config.loadFromFile();
         if (!claimedReceiptIds.add(receiptId)) {
             Log.d(TAG, "Skip dispatch (already claimed) receiptId=" + receiptId);
             return;
