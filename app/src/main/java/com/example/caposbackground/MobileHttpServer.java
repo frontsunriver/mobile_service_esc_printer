@@ -60,7 +60,15 @@ public class MobileHttpServer extends NanoHTTPD {
         boolean k4 = isFlagSet(bodyJson, "kitchen4");
         boolean k5 = isFlagSet(bodyJson, "kitchen5");
         if (!thermal && !kitchen && !k1 && !k2 && !k3 && !k4 && !k5) return;
-        PrintQueueManager.getInstance(appContext).dispatchReceipt(id);
+        // Dispatch from JSON flags, not a DB re-read. TEXT "true" used to come back as false.
+        PendingReceipt receipt = new PendingReceipt(
+                id,
+                bodyJson.optString("header", ""),
+                bodyJson.optString("content", ""),
+                bodyJson.optString("footer", ""),
+                uniqueOrderKey(bodyJson),
+                thermal, kitchen, k1, k2, k3, k4, k5);
+        PrintQueueManager.getInstance(appContext).dispatchReceipt(receipt);
     }
 
     /** Drawer kick is not a receipt. Match the dedicated path or action so it is not saved. */
@@ -70,6 +78,21 @@ public class MobileHttpServer extends NanoHTTPD {
         }
         if (bodyJson == null) return false;
         return "open_drawer".equalsIgnoreCase(bodyJson.optString("action", ""));
+    }
+
+    /** Keep two tickets that arrive in the same second from collapsing into one duplicate. */
+    private static String uniqueOrderKey(JSONObject json) {
+        if (json == null) return "";
+        String[] keys = {
+                "order_no", "orderNo", "order_id", "orderId", "order",
+                "number", "receipt_no", "receiptNo", "receipt_flag", "ticket"
+        };
+        StringBuilder sb = new StringBuilder();
+        for (String key : keys) {
+            String v = json.optString(key, "").trim();
+            if (!v.isEmpty()) sb.append(key).append('=').append(v).append(';');
+        }
+        return sb.toString();
     }
 
     private static boolean isFlagSet(JSONObject json, String key) {

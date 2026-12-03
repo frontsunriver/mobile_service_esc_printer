@@ -144,16 +144,19 @@ public class ReceiptDbHelper extends SQLiteOpenHelper {
     }
 
     private static boolean isFlagColumn(Cursor c, int columnIndex) {
-        if (columnIndex < 0) return false;
-        if (c.isNull(columnIndex)) return false;
-        try {
-            long v = c.getLong(columnIndex);
-            return v == 1;
-        } catch (Exception ignored) { }
+        if (columnIndex < 0 || c.isNull(columnIndex)) return false;
+        // Do not use getLong() first: SQLite returns 0 for TEXT "true" without throwing,
+        // which dropped kitchen jobs when POS sent "kitchen": true.
         String s = c.getString(columnIndex);
         if (s == null) return false;
         s = s.trim().toLowerCase();
-        return "1".equals(s) || "true".equals(s);
+        if ("1".equals(s) || "true".equals(s) || "yes".equals(s)) return true;
+        if ("0".equals(s) || "false".equals(s) || "no".equals(s) || s.isEmpty()) return false;
+        try {
+            return Double.parseDouble(s) != 0;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** True if a receipt row with this id still exists (not yet printed/deleted). */
@@ -215,7 +218,17 @@ public class ReceiptDbHelper extends SQLiteOpenHelper {
 
     private static void putOpt(ContentValues cv, String key, Object value) {
         if (value == null || value == JSONObject.NULL) return;
-        if (value instanceof Number) cv.put(key, ((Number) value).longValue());
-        else cv.put(key, value.toString());
+        if (value instanceof Boolean) {
+            cv.put(key, ((Boolean) value) ? 1L : 0L);
+            return;
+        }
+        if (value instanceof Number) {
+            cv.put(key, ((Number) value).longValue());
+            return;
+        }
+        String s = value.toString().trim();
+        if ("true".equalsIgnoreCase(s) || "yes".equalsIgnoreCase(s)) cv.put(key, 1L);
+        else if ("false".equalsIgnoreCase(s) || "no".equalsIgnoreCase(s)) cv.put(key, 0L);
+        else cv.put(key, s);
     }
 }

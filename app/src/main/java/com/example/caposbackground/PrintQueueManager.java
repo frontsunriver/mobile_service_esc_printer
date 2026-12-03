@@ -38,9 +38,9 @@ public class PrintQueueManager {
     private static final long CHECKOUT_COMBINED_DEDUP_MS = 30000L;
     /**
      * Ignore a second identical thermal- or kitchen-only POST to the same IP within this window
-     * (HTTP retry / double fire on checkout). Intentional re-sends after this still print.
+     * (HTTP retry / double fire on checkout). Same-second different orders must still print.
      */
-    private static final long RECEIPT_IMMEDIATE_DEDUP_MS = 2000L;
+    private static final long RECEIPT_IMMEDIATE_DEDUP_MS = 300L;
 
     public static final int TYPE_THERMAL = 0;
     public static final int TYPE_KITCHEN = 1;
@@ -167,37 +167,44 @@ public class PrintQueueManager {
     public void dispatchReceipt(long receiptId) {
         if (receiptId < 0) return;
         config.loadFromFile();
-        if (!claimedReceiptIds.add(receiptId)) {
-            Log.d(TAG, "Skip dispatch (already claimed) receiptId=" + receiptId);
-            return;
-        }
         PendingReceipt r = db.getById(receiptId);
         if (r == null) {
-            claimedReceiptIds.remove(receiptId);
+            Log.w(TAG, "Skip dispatch, row missing receiptId=" + receiptId);
+            return;
+        }
+        dispatchReceipt(r);
+    }
+
+    public void dispatchReceipt(PendingReceipt r) {
+        if (r == null || r.id < 0) return;
+        config.loadFromFile();
+        if (!claimedReceiptIds.add(r.id)) {
+            Log.d(TAG, "Skip dispatch (already claimed) receiptId=" + r.id);
             return;
         }
 
-        PrintJob job = new PrintJob(r.id, r.header, r.content, r.footer);
+        PrintJob job = new PrintJob(r.id, r.header, r.content, r.footer, r.uniqueKey);
 
         synchronized (dispatchLock) {
             List<Integer> typesToPrint = resolveTypesToPrint(r);
             if (typesToPrint.isEmpty()) {
-                claimedReceiptIds.remove(receiptId);
-                db.delete(receiptId);
-                Log.w(TAG, "No printer targets for receiptId=" + receiptId);
+                claimedReceiptIds.remove(r.id);
+                db.delete(r.id);
+                Log.w(TAG, "No printer targets for receiptId=" + r.id
+                        + " kitchen=" + r.kitchen + " thermal=" + r.thermal);
                 return;
             }
 
             if (shouldSkipBurstOrSplitDuplicate(r, typesToPrint)) {
-                claimedReceiptIds.remove(receiptId);
-                db.delete(receiptId);
-                Log.i(TAG, "Skip duplicate burst/split receiptId=" + receiptId);
+                claimedReceiptIds.remove(r.id);
+                db.delete(r.id);
+                Log.i(TAG, "Skip duplicate burst/split receiptId=" + r.id);
                 return;
             }
 
             jobTargetsRemaining.put(job.id, new AtomicInteger(typesToPrint.size()));
             noteDispatch(r, typesToPrint);
-            Log.i(TAG, "Dispatch receiptId=" + receiptId + " targets=" + typesToPrint.size()
+            Log.i(TAG, "Dispatch receiptId=" + r.id + " targets=" + typesToPrint.size()
                     + " types=" + typesToPrint);
 
             ConcurrentLinkedQueue<PrintJob>[] queues = new ConcurrentLinkedQueue[]{
@@ -252,13 +259,18 @@ public class PrintQueueManager {
     }
 
     private static String contentHash(PendingReceipt r) {
-        return contentHash(r.header, r.content, r.footer);
+        return contentHash(r.header, r.content, r.footer, r.uniqueKey);
     }
 
     private static String contentHash(String header, String content, String footer) {
+        return contentHash(header, content, footer, "");
+    }
+
+    private static String contentHash(String header, String content, String footer, String uniqueKey) {
         String s = (header != null ? header : "")
                 + "\n" + (content != null ? content : "")
-                + "\n" + (footer != null ? footer : "");
+                + "\n" + (footer != null ? footer : "")
+                + "\n" + (uniqueKey != null ? uniqueKey : "");
         return Integer.toHexString(s.hashCode());
     }
 
@@ -296,20 +308,20 @@ public class PrintQueueManager {
 
             long since = now - state.lastDispatchMs;
 
-            if (state.printing) {
+            if (state.printing && since < RECEIPT_IMMEDIATE_DEDUP_MS) {
                 if (r.thermal && hasKitchenFlag(r)) return true;
                 if (isThermalOnly(r)) return true;
-                if (isKitchenOnly(r)) return true;
+                // Kitchen-only while a kitchen ticket is already printing is an HTTP retry.
+                // Kitchen-only while thermal is printing must still be queued.
+                if (isKitchenOnly(r) && state.hadKitchen) return true;
             }
 
-            if (r.thermal && hasKitchenFlag(r) && since < CHECKOUT_COMBINED_DEDUP_MS) {
+            if (r.thermal && hasKitchenFlag(r) && since < RECEIPT_IMMEDIATE_DEDUP_MS) {
                 return true;
             }
 
-            if (since <= SPLIT_RECEIPT_DEDUP_MS) {
-                if (isThermalOnly(r) && state.hadKitchen && !state.hadThermal) return true;
-                if (isKitchenOnly(r) && state.hadThermal && !state.hadKitchen) return true;
-            }
+            // Thermal-only after kitchen-only on the same IP is a split duplicate of the
+            // customer copy. Never drop a kitchen-only ticket: that is a different slip.
 
             if (isThermalOnly(r) && state.hadThermal && since < RECEIPT_IMMEDIATE_DEDUP_MS) {
                 return true;
@@ -512,7 +524,7 @@ public class PrintQueueManager {
                     continue;
                 }
 
-                String hash = contentHash(job.header, job.content, job.footer);
+                String hash = contentHash(job.header, job.content, job.footer, job.uniqueKey);
                 String contentIpKey = contentIpKey(isThermal, hash, ip);
                 long now = System.currentTimeMillis();
                 Long lastPrinted = recentPrintByContentIp.get(contentIpKey);
@@ -545,8 +557,17 @@ public class PrintQueueManager {
                             + " connected=" + connected, e);
                     if (!connected) {
                         completedPrintKeys.remove(key);
-                        jobTargetsRemaining.remove(job.id);
-                        claimedReceiptIds.remove(job.id);
+                        if (job.queueRetries < 2) {
+                            job.queueRetries++;
+                            queue.offer(job);
+                            Log.w(TAG, "Re-queued " + getTypeLabel(type) + " jobId=" + job.id
+                                    + " retry=" + job.queueRetries);
+                        } else {
+                            jobTargetsRemaining.remove(job.id);
+                            claimedReceiptIds.remove(job.id);
+                            Log.e(TAG, "Dropped " + getTypeLabel(type) + " jobId=" + job.id
+                                    + " after connect failures");
+                        }
                     }
                 } finally {
                     state.printing = false;
